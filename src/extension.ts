@@ -28,6 +28,12 @@ class Direnv implements vscode.Disposable {
 	private didUpdate = new vscode.EventEmitter<void>()
 	private blockedPath?: string
 	private cwdOverride?: string
+	// Workspace folder path auto-detected from the active text editor.
+	private activeFolderPath?: string
+	// True while an automatic folder-switch load is in progress — suppresses
+	// extension host restarts that would otherwise fire on every switch.
+	private isAutoSwitch = false
+	private switchDebounce?: ReturnType<typeof setTimeout>
 	private watchers = vscode.Disposable.from()
 
 	constructor(
@@ -43,8 +49,30 @@ class Direnv implements vscode.Disposable {
 		this.didUpdate.event(() => this.onDidUpdate())
 	}
 
+	// Returns the per-workspace-folder EnvironmentVariableCollection for terminals.
+	// Each folder gets its own scoped collection so terminals opened in different
+	// folders inherit the correct environment without interfering with each other.
 	private get environment() {
+		const folder = this.activeWorkspaceFolder
+		if (folder) {
+			return this.context.environmentVariableCollection.getScoped({ workspaceFolder: folder })
+		}
 		return this.context.environmentVariableCollection
+	}
+
+	// The workspace folder that owns the current direnv context.
+	// Priority: manual cwdOverride > auto-detected activeFolderPath > first folder.
+	private get activeWorkspaceFolder(): vscode.WorkspaceFolder | undefined {
+		const fsPath = this.cwdOverride ?? this.activeFolderPath
+		if (fsPath) {
+			return vscode.workspace.workspaceFolders?.find((f) => f.uri.fsPath === fsPath)
+		}
+		return vscode.workspace.workspaceFolders?.[0]
+	}
+
+	// The CWD passed to `direnv export json`.
+	private get effectiveCwd(): string {
+		return this.cwdOverride ?? this.activeFolderPath ?? direnv.cwd()
 	}
 
 	private get cache() {
@@ -104,7 +132,7 @@ class Direnv implements vscode.Disposable {
 				canSelectFiles: true,
 				canSelectFolders: false,
 				canSelectMany: false,
-				defaultUri: vscode.Uri.file(direnv.cwd()),
+				defaultUri: vscode.Uri.file(this.effectiveCwd),
 				filters: { ['.envrc']: ['envrc'] },
 				openLabel: 'Load',
 				title: 'Select .envrc to load',
@@ -138,6 +166,29 @@ class Direnv implements vscode.Disposable {
 		const data = this.restoreCache()
 		this.updateEnvironment(data)
 		void this.load()
+	}
+
+	// Called when the active text editor changes. Switches the direnv context
+	// when the user opens a file from a different workspace folder.
+	// Debounced so that rapid tab-switching doesn't trigger repeated reloads.
+	activeEditorChanged(editor: vscode.TextEditor): void {
+		if (this.cwdOverride) return
+
+		const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri)
+		if (!folder) return
+
+		const newFolderPath = folder.uri.fsPath
+		if (newFolderPath === this.activeFolderPath) return
+
+		if (this.switchDebounce) clearTimeout(this.switchDebounce)
+		this.switchDebounce = setTimeout(() => {
+			this.switchDebounce = undefined
+			this.output.appendLine(`switching folder: ${newFolderPath}`)
+			this.activeFolderPath = newFolderPath
+			this.isAutoSwitch = true
+			this.resetProcessEnv()
+			void this.resetCache().then(() => this.load())
+		}, 1500)
 	}
 
 	private restoreCache(): Data | undefined {
@@ -195,29 +246,32 @@ class Direnv implements vscode.Disposable {
 
 	private updateEnvironment(data?: Data) {
 		if (data === undefined) return
-		// Avoid updating the environment & cleaning out watchers if data is empty
-		// such as when `direnv.dump()` is called twice without changes
 		if (data.size === 0) return
 		for (const [key, value] of data) {
 			if (!this.backup.has(key)) {
-				// keep the oldest value
 				this.backup.set(key, process.env[key])
 			}
-
 			this.updateTerminalEnv(key, value)
 			this.updateProcessEnv(key, value)
 		}
 		this.updateWatchers(data)
 	}
 
-	private resetEnvironment(data?: Data) {
+	// Restores process.env to backed-up values and clears the active folder's
+	// terminal env collection. Does NOT clear cwdOverride — safe for auto-switching.
+	private resetProcessEnv(data?: Data) {
 		for (const [key, value] of this.backup) {
 			this.updateProcessEnv(key, value)
 		}
 		this.backup.clear()
 		this.environment.clear()
-		this.cwdOverride = undefined
 		this.updateWatchers(data)
+	}
+
+	// Full environment reset: also clears the manual cwdOverride.
+	private resetEnvironment(data?: Data) {
+		this.resetProcessEnv(data)
+		this.cwdOverride = undefined
 	}
 
 	private updateProcessEnv(key: string, value: string | null | undefined) {
@@ -233,7 +287,7 @@ class Direnv implements vscode.Disposable {
 		if (value === null && this.backup.get(key) === undefined) {
 			this.environment.delete(key)
 		} else {
-			this.environment.replace(key, value ?? '') // can't unset, set to empty instead
+			this.environment.replace(key, value ?? '')
 		}
 	}
 
@@ -256,7 +310,8 @@ class Direnv implements vscode.Disposable {
 		this.blockedPath = undefined
 		this.status.update(status.State.loading)
 		try {
-			const data = await direnv.dump(this.cwdOverride)
+			// Use effectiveCwd so the right .envrc is loaded for the active folder.
+			const data = await direnv.dump(this.effectiveCwd)
 			this.didLoad.fire(data)
 		} catch (err) {
 			if (err instanceof direnv.BlockedError) {
@@ -304,7 +359,7 @@ class Direnv implements vscode.Disposable {
 				added,
 				changed,
 				removed,
-				currentFolder: this.cwdOverride,
+				currentFolder: this.cwdOverride ?? this.activeFolderPath,
 			})
 		}
 		this.status.update(state)
@@ -361,6 +416,11 @@ class Direnv implements vscode.Disposable {
 	}
 
 	private async onDidUpdate() {
+		// Automatic folder switches update the env frequently — don't restart on those.
+		if (this.isAutoSwitch) {
+			this.isAutoSwitch = false
+			return
+		}
 		if (await this.shouldRestart()) {
 			if (vscode.env.remoteName === undefined) {
 				await vscode.commands.executeCommand('workbench.action.restartExtensionHost')
@@ -444,6 +504,12 @@ export function activate(context: vscode.ExtensionContext) {
 		}),
 		vscode.workspace.onDidChangeConfiguration(async (e) => {
 			await instance.configurationChanged(e)
+		}),
+		// Switch direnv context when the active editor moves to a different workspace folder.
+		vscode.window.onDidChangeActiveTextEditor((editor) => {
+			if (editor) {
+				instance.activeEditorChanged(editor)
+			}
 		}),
 	)
 	instance.restore()

@@ -51,7 +51,13 @@ const echo = {
 	['EDITOR']: 'echo',
 }
 
-export function cwd(): string {
+export function cwd(folder?: vscode.WorkspaceFolder): string {
+	if (folder) return folder.uri.fsPath
+	const editor = vscode.window.activeTextEditor
+	if (editor) {
+		const f = vscode.workspace.getWorkspaceFolder(editor.document.uri)
+		if (f) return f.uri.fsPath
+	}
 	return vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? os.homedir()
 }
 
